@@ -69,6 +69,60 @@ import {
 } from '../api/subagents.schema.ts'
 
 /**
+ * Mint a v4 UUID without requiring `crypto.randomUUID`: it exists only in
+ * secure contexts and pre-2022 engines, while this file ships to the browser
+ * over the supported LAN-HTTP posture. Native when present; otherwise backed
+ * by `crypto.getRandomValues`, which every engine exposes.
+ * @returns a v4 UUID string.
+ */
+function randomUuid(): string {
+  if (typeof globalThis.crypto.randomUUID === 'function') return globalThis.crypto.randomUUID()
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  view.setUint8(6, (view.getUint8(6) & 0x0f) | 0x40)
+  view.setUint8(8, (view.getUint8(8) & 0x3f) | 0x80)
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+/**
+ * Preserve timeout behavior on browsers without `AbortSignal.timeout` (pre-2022
+ * engines): this file ships to the browser over the supported LAN-HTTP posture.
+ * Native when present; otherwise a controller aborted by a one-shot timer.
+ * @param ms - delay before the returned signal aborts.
+ * @returns an abort signal that fires after `ms` milliseconds.
+ */
+function timeoutSignal(ms: number): AbortSignal {
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms)
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+  }, ms)
+  controller.signal.addEventListener('abort', () => { clearTimeout(timer) }, { once: true })
+  return controller.signal
+}
+
+/**
+ * Fuse several signals into one without requiring `AbortSignal.any` (pre-2023
+ * engines); native when present. The fallback adopts the FIRST source's
+ * reason, matching native semantics.
+ * @param signals - sources; an already-aborted source wins immediately.
+ * @returns a composite signal aborted when any source aborts.
+ */
+function anySignal(signals: AbortSignal[]): AbortSignal {
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals)
+  const controller = new AbortController()
+  for (const signal of signals) {
+    if (signal.aborted) {
+      controller.abort(signal.reason)
+      return controller.signal
+    }
+    signal.addEventListener('abort', () => { controller.abort(signal.reason) }, { once: true })
+  }
+  return controller.signal
+}
+
+/**
  * Client consumption face of the contract (shape a): same domain tree as ApiProxy, but unary
  * methods take the business payload directly — the carrier mints the rpcId and wraps the
  * envelope. Business code needing the call's rpcId reads it from the RpcResponse echo.
@@ -296,8 +350,7 @@ export abstract class AbstractApiClient implements IApiClient {
   }
 
   protected mintRpcId(): RpcId {
-    // crypto.randomUUID is a Web API (browser + Node ≥19): keeps this base platform-neutral.
-    return RpcId(crypto.randomUUID())
+    return RpcId(randomUuid())
   }
 
   /**
@@ -312,8 +365,8 @@ export abstract class AbstractApiClient implements IApiClient {
   ): Promise<Response> {
     const requestSignal = timeoutPolicy === 'default'
       ? signal === undefined
-        ? AbortSignal.timeout(this.timeoutMs)
-        : AbortSignal.any([AbortSignal.timeout(this.timeoutMs), signal])
+        ? timeoutSignal(this.timeoutMs)
+        : anySignal([timeoutSignal(this.timeoutMs), signal])
       : signal
     const response = await this.doFetch(new URL(path, this.resolveBase()), {
       method: 'POST',

@@ -803,3 +803,36 @@ describe('resolveBase', () => {
     }
   })
 })
+
+describe('legacy-browser fetch carrier', () => {
+  class Probe extends AbstractApiClient {
+    observed: { url: string; signal?: AbortSignal | undefined }[] = []
+    protected async doFetch(input: URL, init?: RequestInit): Promise<Response> {
+      this.observed.push({ url: input.href, signal: init?.signal ?? undefined })
+      const rpcId = typeof init?.body === 'string' ? (JSON.parse(init.body) as { rpcId?: string }).rpcId ?? '' : ''
+      return Response.json({ type: 'server-response', rpcId, result: { ok: true, value: { items: [] } } })
+    }
+  }
+
+  it('calls unary RPC without AbortSignal.any/timeout or crypto.randomUUID', async () => {
+    // A pre-2023 engine (or browsers on insecure origins) lacks all three; the
+    // carrier must fall back to getRandomValues + an AbortController composite.
+    const anyDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'any')
+    const timeoutDesc = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')
+    const randomUuidDesc = Object.getOwnPropertyDescriptor(globalThis.crypto, 'randomUUID')
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true })
+    Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true })
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: undefined, configurable: true })
+    try {
+      const probe = new Probe()
+      const response = await probe.sessions.list({})
+      expect(response.result.ok).toBe(true)
+      expect(probe.observed).toHaveLength(1)
+      expect(probe.observed[0]?.signal).toBeInstanceOf(AbortSignal)
+    } finally {
+      if (anyDesc !== undefined) Object.defineProperty(AbortSignal, 'any', anyDesc)
+      if (timeoutDesc !== undefined) Object.defineProperty(AbortSignal, 'timeout', timeoutDesc)
+      if (randomUuidDesc !== undefined) Object.defineProperty(globalThis.crypto, 'randomUUID', randomUuidDesc)
+    }
+  })
+})
